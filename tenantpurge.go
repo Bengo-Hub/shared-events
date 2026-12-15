@@ -84,6 +84,11 @@ type TenantPurger struct {
 	Skip []string
 	// TenantTables lists the tables keyed by the tenant's own id (default tenants, auth_tenants).
 	TenantTables []string
+	// BeforePurge, when set, runs on a confirmed purge before any row is deleted, while the rows
+	// still name the tenant's stored files. It deletes what the database cannot (objects in
+	// storage). It must be safe to run again, because the event is redelivered when the delete
+	// fails, and it bounds its own retries: it cannot stop the purge.
+	BeforePurge func(ctx context.Context, tenantID uuid.UUID)
 }
 
 type tenantColumn struct {
@@ -266,6 +271,9 @@ func (p *TenantPurger) handle(msg *nats.Msg) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	if p.BeforePurge != nil {
+		p.BeforePurge(ctx, tenantID)
+	}
 	n, err := p.Purge(ctx, tenantID)
 	if err != nil {
 		log.Error("tenant.purge: failed, will retry", zap.String("tenant_id", tenantID.String()), zap.Error(err))
