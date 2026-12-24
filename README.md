@@ -325,3 +325,13 @@ One contract for every kind of credit: tenant wallets in subscriptions-api (AI c
 - `Notify(ctx, claim, ttl, alert, publish)` claims the key, then publishes. The caller supplies the claim (Redis `ClaimOnce`, or a ledger marker inside the spend's own transaction) and the publish (a JetStream publish or an outbox insert).
 
 The stream that owns `billing.>` is subscriptions-api's `subscription` stream.
+
+## Tenant merge (`tenantmerge.go`, v0.13.0+)
+
+The contract between auth-api and each service when one business is merged into another as one more of its outlets. auth sends `auth.tenant.merge.requested` on its `auth` stream. Each service named in the request's steps moves what the source holds and answers on `<service>.tenant.merge.completed` or `<service>.tenant.merge.failed`.
+
+- `ParseTenantMergeRequest(data)` reads the request from its envelope and refuses one without a merge id, without both tenants, or into the same tenant.
+- `req.StepFor(service)` is the service's step (`History` is the owner's choice to move past activity too). A retry names only the step being retried, so a service that isn't asked does nothing.
+- `TenantMergeAnswer(service, req, TenantMergeCompleted|TenantMergeFailed, extra)` builds the answer event. Write it through the outbox in the same transaction as the move. auth reads `rows` from a completed answer and `reason` from a failed one.
+
+Design: auth-api `docs/superpowers/specs/2026-12-19-tenant-merge-design.md`.
