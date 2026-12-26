@@ -18,6 +18,8 @@ type EventPublisher interface {
 type PollerConfig struct {
 	BatchSize  int
 	PollPeriod time.Duration
+	// OnParked is told about an event that will not be tried again. Optional.
+	OnParked ParkedFunc
 }
 
 // OutboxPoller polls the outbox repository and dispatches pending events via an EventPublisher.
@@ -29,6 +31,7 @@ type OutboxPoller struct {
 	logger     *zap.Logger
 	batchSize  int
 	pollPeriod time.Duration
+	onParked   ParkedFunc
 	wg         sync.WaitGroup
 	stopCh     chan struct{}
 }
@@ -47,6 +50,7 @@ func NewOutboxPoller(repo OutboxRepository, pub EventPublisher, logger *zap.Logg
 		logger:     logger.Named("outbox.poller"),
 		batchSize:  cfg.BatchSize,
 		pollPeriod: cfg.PollPeriod,
+		onParked:   cfg.OnParked,
 		stopCh:     make(chan struct{}),
 	}
 }
@@ -95,28 +99,5 @@ func (p *OutboxPoller) poll(ctx context.Context) {
 		return
 	}
 
-	for _, record := range records {
-		event, err := FromJSON(record.Payload)
-		if err != nil {
-			p.logger.Warn("invalid outbox payload, marking failed",
-				zap.String("id", record.ID.String()), zap.Error(err))
-			_ = p.repo.MarkAsFailed(ctx, record.ID, err.Error(), time.Now())
-			continue
-		}
-
-		if err := p.publisher.Publish(ctx, event); err != nil {
-			p.logger.Warn("failed to publish record",
-				zap.String("id", record.ID.String()),
-				zap.String("event_type", record.EventType),
-				zap.Error(err),
-			)
-			_ = p.repo.MarkAsFailed(ctx, record.ID, err.Error(), time.Now())
-			continue
-		}
-
-		if err := p.repo.MarkAsPublished(ctx, record.ID, time.Now()); err != nil {
-			p.logger.Error("failed to mark record as published",
-				zap.String("id", record.ID.String()), zap.Error(err))
-		}
-	}
+	deliver(ctx, p.repo, p.logger, p.onParked, records, p.publisher.Publish)
 }

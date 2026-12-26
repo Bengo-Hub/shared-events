@@ -10,8 +10,8 @@ Standardized event publishing library for Codevertex microservices, implementing
 - ✅ **NATS JetStream Integration** - Reliable event publishing
 - ✅ **Background Publisher Worker** - Automatic event processing
 - ✅ **Event Versioning** - Schema version support
-- ✅ **Retry Logic** - Configurable retry attempts and delays
-- ✅ **Dead Letter Handling** - Failed events after max attempts
+- ✅ **Retry Logic** - Growing waits with jitter for about a day (v0.14.0+)
+- ✅ **Dead Letter Handling** - Parked events raise a hook and can be replayed (v0.14.0+)
 - ✅ **Multi-replica safe** - outbox rows are claimed with `FOR UPDATE SKIP LOCKED` (v0.6.2+) and every JetStream publish carries `Nats-Msg-Id` (v0.7.0+) so a republish is dropped by the server
 - ✅ **Cross-pod fan-out** - `Broadcaster` relays WebSocket/SSE hub messages and cache invalidations to every replica (v0.7.0+)
 
@@ -270,14 +270,31 @@ cfg := events.PublisherConfig{
 	JetStream:    js,
 	Repository:   outboxRepo,
 	Logger:       logger,
-	MaxRetries:   10,              // Max retries per event
-	RetryDelay:   5 * time.Second, // Delay between retries
 	BatchSize:    100,             // Events per batch
 	PollInterval: 2 * time.Second, // Poll frequency
-	MaxAttempts:  15,              // Max attempts before marking as FAILED
+	// Told about an event that will not be tried again
+	OnParked: events.ParkedAlert("treasury", events.NewJetStreamAdapter(js, logger), logger),
 }
 publisher := events.NewPublisher(cfg)
 ```
+
+## Retries, parking and replay (v0.14.0+)
+
+- A failed event waits 5s, 10s, 20s and so on up to 30 minutes, spread by a quarter either way. After
+  56 tries, about 24 hours, it is parked as FAILED. No new column is needed: the wait comes from
+  `attempts` and `last_attempt_at`.
+- When the broker itself is away, a poll tries one event and hands the rest back untried.
+- An event nobody could receive (not JSON, no event envelope, not a valid subject) is parked at once.
+  Always write the outbox through `CreateOutboxRecordInTx`, which stores the whole event.
+- `OnParked` runs once for each parked event. `ParkedAlert("treasury", adapter, log)` publishes
+  `treasury.outbox.parked` straight to the broker, one message an hour for a service, which
+  notifications-api emails to the platform's people.
+- `SQLOutboxRepository.ReplayFailed(ctx, ids...)` sends parked events again once the cause is fixed.
+- `NATSAdapter` and `JetStreamAdapter` return an error without a connection. Before v0.14.0 they
+  reported success, and the poller then deleted the event unsent.
+
+Upgrading: `PublisherConfig` lost `MaxRetries`, `RetryDelay` and `MaxAttempts`. No service set them, and
+only the first of the three limits ever applied.
 
 ## Best Practices
 

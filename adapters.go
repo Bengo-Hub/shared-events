@@ -23,9 +23,8 @@ func NewNATSAdapter(conn *nats.Conn, logger *zap.Logger) *NATSAdapter {
 // Publish publishes an event to NATS on the event's derived subject.
 func (a *NATSAdapter) Publish(_ context.Context, event *Event) error {
 	if a.conn == nil {
-		a.logger.Warn("NATS connection not available, skipping publish",
-			zap.String("event_type", event.EventType))
-		return nil
+		// An error, not a skip: the poller deletes an event it believes was published.
+		return fmt.Errorf("no NATS connection: %w", nats.ErrConnectionClosed)
 	}
 	data, err := event.ToJSON()
 	if err != nil {
@@ -55,9 +54,7 @@ func NewJetStreamAdapter(js nats.JetStreamContext, logger *zap.Logger) *JetStrea
 // Publish publishes an event to JetStream with standard metadata headers.
 func (a *JetStreamAdapter) Publish(_ context.Context, event *Event) error {
 	if a.js == nil {
-		a.logger.Warn("JetStream not available, skipping publish",
-			zap.String("event_type", event.EventType))
-		return nil
+		return fmt.Errorf("no JetStream context: %w", nats.ErrConnectionClosed)
 	}
 	data, err := event.ToJSON()
 	if err != nil {

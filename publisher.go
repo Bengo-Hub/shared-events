@@ -9,18 +9,14 @@ import (
 	"go.uber.org/zap"
 )
 
-// Publisher publishes events from the outbox to NATS.
+// Publisher publishes events from the outbox to JetStream.
 type Publisher struct {
-	js     nats.JetStreamContext
-	repo   OutboxRepository
-	logger *zap.Logger
-
-	// Configuration
-	maxRetries   int
-	retryDelay   time.Duration
+	out          *JetStreamAdapter
+	repo         OutboxRepository
+	logger       *zap.Logger
 	batchSize    int
 	pollInterval time.Duration
-	maxAttempts  int
+	onParked     ParkedFunc
 }
 
 // PublisherConfig holds configuration for the publisher.
@@ -28,11 +24,10 @@ type PublisherConfig struct {
 	JetStream    nats.JetStreamContext
 	Repository   OutboxRepository
 	Logger       *zap.Logger
-	MaxRetries   int           // Max retries for failed events
-	RetryDelay   time.Duration // Delay between retries
 	BatchSize    int           // Number of events to process per batch
 	PollInterval time.Duration // How often to poll for pending events
-	MaxAttempts  int           // Max attempts before marking as FAILED
+	// OnParked is told about an event that will not be tried again. Optional.
+	OnParked ParkedFunc
 }
 
 // DefaultPublisherConfig returns a default configuration.
@@ -41,25 +36,21 @@ func DefaultPublisherConfig(js nats.JetStreamContext, repo OutboxRepository, log
 		JetStream:    js,
 		Repository:   repo,
 		Logger:       logger,
-		MaxRetries:   MaxOutboxAttempts,
-		RetryDelay:   5 * time.Second,
 		BatchSize:    100,
 		PollInterval: 2 * time.Second,
-		MaxAttempts:  MaxOutboxAttempts,
 	}
 }
 
 // NewPublisher creates a new outbox publisher.
 func NewPublisher(cfg PublisherConfig) *Publisher {
+	log := cfg.Logger.Named("outbox-publisher")
 	return &Publisher{
-		js:           cfg.JetStream,
+		out:          NewJetStreamAdapter(cfg.JetStream, log),
 		repo:         cfg.Repository,
-		logger:       cfg.Logger.Named("outbox-publisher"),
-		maxRetries:   cfg.MaxRetries,
-		retryDelay:   cfg.RetryDelay,
+		logger:       log,
 		batchSize:    cfg.BatchSize,
 		pollInterval: cfg.PollInterval,
-		maxAttempts:  cfg.MaxAttempts,
+		onParked:     cfg.OnParked,
 	}
 }
 
@@ -88,79 +79,6 @@ func (p *Publisher) processBatch(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("get pending records: %w", err)
 	}
-
-	if len(records) == 0 {
-		return nil // No pending events
-	}
-
-	p.logger.Info("processing batch", zap.Int("count", len(records)))
-
-	for _, record := range records {
-		if err := p.publishRecord(ctx, record); err != nil {
-			p.logger.Error("failed to publish event",
-				zap.String("event_id", record.ID.String()),
-				zap.String("event_type", record.EventType),
-				zap.Error(err),
-			)
-			// Continue processing other events
-		}
-	}
-
-	return nil
-}
-
-// publishRecord publishes a single event record.
-func (p *Publisher) publishRecord(ctx context.Context, record *OutboxRecord) error {
-	// Deserialize event
-	event, err := FromJSON(record.Payload)
-	if err != nil {
-		// Invalid payload, mark as failed
-		errorMsg := fmt.Sprintf("invalid event payload: %v", err)
-		return p.repo.MarkAsFailed(ctx, record.ID, errorMsg, time.Now().UTC())
-	}
-
-	// Check max attempts
-	if record.Attempts >= p.maxAttempts {
-		errorMsg := fmt.Sprintf("max attempts (%d) exceeded", p.maxAttempts)
-		return p.repo.MarkAsFailed(ctx, record.ID, errorMsg, time.Now().UTC())
-	}
-
-	// Publish to NATS
-	subject := event.Subject()
-	data, err := event.ToJSON()
-	if err != nil {
-		errorMsg := fmt.Sprintf("marshal event: %v", err)
-		return p.repo.MarkAsFailed(ctx, record.ID, errorMsg, time.Now().UTC())
-	}
-
-	headers := EventHeaders(event)
-
-	msg := nats.NewMsg(subject)
-	msg.Data = data
-	msg.Header = headers
-
-	_, err = p.js.PublishMsg(msg)
-	if err != nil {
-		// Retry later
-		errorMsg := fmt.Sprintf("publish to NATS: %v", err)
-		return p.repo.MarkAsFailed(ctx, record.ID, errorMsg, time.Now().UTC())
-	}
-
-	// Mark as published
-	publishedAt := time.Now().UTC()
-	if err := p.repo.MarkAsPublished(ctx, record.ID, publishedAt); err != nil {
-		p.logger.Error("failed to mark event as published",
-			zap.String("event_id", record.ID.String()),
-			zap.Error(err),
-		)
-		return err
-	}
-
-	p.logger.Info("event published",
-		zap.String("event_id", record.ID.String()),
-		zap.String("event_type", event.EventType),
-		zap.String("subject", subject),
-	)
-
+	deliver(ctx, p.repo, p.logger, p.onParked, records, p.out.Publish)
 	return nil
 }

@@ -36,12 +36,10 @@ const (
 	// concurrently would repeatedly select and publish the same PENDING rows.
 	StatusProcessing = "PROCESSING"
 
-	// MaxOutboxAttempts bounds how many times the publisher will try to deliver a
-	// single outbox event before it is parked as FAILED (terminal) and removed
-	// from the PENDING poll. This prevents the busy-retry loop that occurs if a
-	// stuck event is never made terminal, keeping the publisher (and the DB) from
-	// being hammered indefinitely by an undeliverable event.
-	MaxOutboxAttempts = 3
+	// MaxOutboxAttempts bounds how many times one event is tried before it is parked as
+	// FAILED. With the waits of RetryDelay that is about 24 hours, so a broker outage or a
+	// missing stream has a day to be fixed before anything needs a replay.
+	MaxOutboxAttempts = 56
 )
 
 // OutboxRepository defines the interface for outbox persistence.

@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -76,13 +78,22 @@ const processingClaimStaleAfter = 2 * time.Minute
 // the claim atomic and mutually exclusive across replicas: concurrent claims never intersect.
 // The claimed rows are flagged StatusProcessing (not deleted or left PENDING) so a crashed
 // claimer's rows are reclaimable after processingClaimStaleAfter instead of being lost.
+//
+// A row that failed before is claimed only once its wait is over (RetryDelay, spread by a quarter
+// either way). The spread comes from the row's id and attempt count, so it stays the same from one
+// poll to the next.
 func (r *SQLOutboxRepository) GetPendingRecords(ctx context.Context, limit int) ([]*OutboxRecord, error) {
 	query := `
 		UPDATE outbox_events
 		SET status = $1, last_attempt_at = $2
 		WHERE id IN (
 			SELECT id FROM outbox_events
-			WHERE status = $3 OR (status = $1 AND last_attempt_at < $4)
+			WHERE (status = $3 AND (
+			        attempts = 0 OR last_attempt_at IS NULL
+			        OR last_attempt_at <= $2::timestamptz - make_interval(secs =>
+			             LEAST($6::float8, $7::float8 * power(2, LEAST(attempts, 20) - 1))
+			             * (0.75 + (abs(hashtext(id::text || attempts::text)::bigint) % 1000) / 2000.0))))
+			   OR (status = $1 AND last_attempt_at < $4)
 			ORDER BY created_at ASC
 			LIMIT $5
 			FOR UPDATE SKIP LOCKED
@@ -95,7 +106,8 @@ func (r *SQLOutboxRepository) GetPendingRecords(ctx context.Context, limit int) 
 
 	now := time.Now().UTC()
 	staleCutoff := now.Add(-processingClaimStaleAfter)
-	rows, err := r.db.QueryContext(ctx, query, StatusProcessing, now, StatusPending, staleCutoff, limit)
+	rows, err := r.db.QueryContext(ctx, query, StatusProcessing, now, StatusPending, staleCutoff, limit,
+		retryCap.Seconds(), retryBase.Seconds())
 	if err != nil {
 		return nil, fmt.Errorf("query pending records: %w", err)
 	}
@@ -142,6 +154,8 @@ func (r *SQLOutboxRepository) GetPendingRecords(ctx context.Context, limit int) 
 		return nil, fmt.Errorf("rows error: %w", err)
 	}
 
+	// UPDATE ... RETURNING gives the rows back in any order. Send the oldest first.
+	slices.SortStableFunc(records, func(a, b *OutboxRecord) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return records, nil
 }
 
@@ -171,27 +185,62 @@ func (r *SQLOutboxRepository) MarkAsPublished(ctx context.Context, id uuid.UUID,
 	return nil
 }
 
-// MarkAsFailed records a failed publish attempt. It increments the attempt
-// counter and keeps the event PENDING for another retry until it reaches
-// MaxOutboxAttempts, at which point it is parked as FAILED (terminal) so the
-// poller stops selecting it. This bounds retries and prevents the busy-retry
-// loop that occurs when an undeliverable event is perpetually reset to PENDING.
-// FAILED rows are deliberately retained for troubleshooting.
+// MarkAsFailed records a failed publish attempt, as Fail does for a failure worth trying again.
 func (r *SQLOutboxRepository) MarkAsFailed(ctx context.Context, id uuid.UUID, errorMessage string, lastAttemptAt time.Time) error {
-	query := `
+	_, err := r.Fail(ctx, id, errorMessage, lastAttemptAt, false)
+	return err
+}
+
+// Fail records a failed publish attempt. The event goes back to PENDING and waits for RetryDelay. On its
+// MaxOutboxAttempts-th try, or at once when permanent, it is parked as FAILED instead: the row is kept,
+// and only ReplayFailed sends it again.
+func (r *SQLOutboxRepository) Fail(ctx context.Context, id uuid.UUID, reason string, at time.Time, permanent bool) (parked bool, err error) {
+	err = r.db.QueryRowContext(ctx, `
 		UPDATE outbox_events
 		SET attempts = attempts + 1,
 		    last_attempt_at = $1,
 		    error_message = $2,
-		    status = CASE WHEN attempts + 1 >= $3 THEN $4 ELSE $5 END
-		WHERE id = $6
-	`
-
-	_, err := r.db.ExecContext(ctx, query, lastAttemptAt, errorMessage, MaxOutboxAttempts, StatusFailed, StatusPending, id)
+		    status = CASE WHEN $3 OR attempts + 1 >= $4 THEN $5 ELSE $6 END
+		WHERE id = $7
+		RETURNING status = $5
+	`, at, reason, permanent, MaxOutboxAttempts, StatusFailed, StatusPending, id).Scan(&parked)
 	if err != nil {
-		return fmt.Errorf("update outbox record: %w", err)
+		return false, fmt.Errorf("update outbox record: %w", err)
 	}
+	return parked, nil
+}
 
+// Release hands claimed events back untried. They are due at once and no attempt is counted.
+func (r *SQLOutboxRepository) Release(ctx context.Context, ids []uuid.UUID) error {
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE outbox_events SET status = $1, last_attempt_at = NULL
+		WHERE status = $2 AND id = ANY(string_to_array($3, ',')::uuid[])
+	`, StatusPending, StatusProcessing, joinIDs(ids))
+	if err != nil {
+		return fmt.Errorf("release outbox records: %w", err)
+	}
 	return nil
+}
+
+// ReplayFailed sends parked events again, with a fresh set of attempts, and returns how many it found.
+// Fix the cause first: an event that can never be delivered is parked again on its next try.
+func (r *SQLOutboxRepository) ReplayFailed(ctx context.Context, ids ...uuid.UUID) (int64, error) {
+	res, err := r.db.ExecContext(ctx, `
+		UPDATE outbox_events SET status = $1, attempts = 0, last_attempt_at = NULL
+		WHERE status = $2 AND id = ANY(string_to_array($3, ',')::uuid[])
+	`, StatusPending, StatusFailed, joinIDs(ids))
+	if err != nil {
+		return 0, fmt.Errorf("replay outbox records: %w", err)
+	}
+	return res.RowsAffected()
+}
+
+// joinIDs passes a list of ids as one text value, which every Postgres driver can send.
+func joinIDs(ids []uuid.UUID) string {
+	s := make([]string, len(ids))
+	for i, id := range ids {
+		s[i] = id.String()
+	}
+	return strings.Join(s, ",")
 }
 
